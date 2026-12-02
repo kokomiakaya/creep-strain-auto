@@ -1,7 +1,8 @@
 % 蠕变曲线处理、稳态区间自动识别与最低蠕变速率估计
 % 修改下方配置后运行。MATLAB R2019a 或更新版本；不依赖额外工具箱。
 % 稳态是按可调整的数值判据识别的候选区间，不是材料机制的自动证明。
-% 手选最低速率时点击速率图上的时间位置。最终结果和自动候选分别见 MinimumRate、AutoMinimumRate。
+% 自动最低速率只从平滑求导后的正值中选取；手选时点击速率图上的时间位置。
+% 最终结果和自动候选分别见 MinimumRate、AutoMinimumRate。
 clear; clc; close all;
 
 %% 1. 用户配置
@@ -101,12 +102,12 @@ if minimum_rate_half_window ~= N
     minimum_rate_overlay(~minimum_rate_mask) = NaN;
 end
 fprintf('最低速率判断状态：%s\n',minimum_rate.Status{1});
+if minimum_rate.ExcludedNonpositivePoints > 0
+    fprintf('最低速率搜索中排除的非正速率点：%d\n',minimum_rate.ExcludedNonpositivePoints);
+end
 if isfinite(minimum_rate.MinCreepRate_s_1)
-    fprintf('最低蠕变速率：%.6e s^-1；时间：%.6g h\n', ...
+    fprintf('最低正蠕变速率：%.6e s^-1；时间：%.6g h\n', ...
         minimum_rate.MinCreepRate_s_1,minimum_rate.Time_h);
-elseif isfinite(minimum_rate.CandidateRate_s_1)
-    fprintf('平滑求导后的最低候选值：%.6e s^-1；时间：%.6g h\n', ...
-        minimum_rate.CandidateRate_s_1,minimum_rate.Time_h);
 end
 if ~minimum_rate.UsableForStressExponent
     fprintf('最低速率结果需要复核；请检查速率曲线、搜索时段与回归窗口。\n');
@@ -327,6 +328,7 @@ if isfinite(primary.CutoffIndex)
 end
 details.MinimumRateCurve_s_1 = minimum_rate_curve;
 details.InMinimumRateSearch = minimum_rate_mask;
+details.IsPositiveRateCandidate = minimum_rate_mask & minimum_rate_curve > 0;
 writetable(details,output_path,'Sheet','ProcessedData');
 writetable(minimum_rate,output_path,'Sheet','MinimumRate');
 writetable(auto_minimum_rate,output_path,'Sheet','AutoMinimumRate');
@@ -618,10 +620,11 @@ end
 
 function [result,mask] = findMinimumCreepRate(t,r,frame,half,time_range)
     result = table({'INSUFFICIENT_SUPPORT'},{'AUTO'},false,NaN,NaN,NaN,NaN, ...
-        NaN,NaN,NaN,NaN,frame,2*half+1, ...
+        NaN,NaN,NaN,NaN,frame,2*half+1,0, ...
         'VariableNames',{'Status','SelectionMode','UsableForStressExponent','MinCreepRate_s_1', ...
         'CandidateRate_s_1','Time_h','RequestedTime_h','SearchStart_h','SearchEnd_h', ...
-        'WindowStart_h','WindowEnd_h','SmoothingFramePoints','SlopeWindowPoints'});
+        'WindowStart_h','WindowEnd_h','SmoothingFramePoints','SlopeWindowPoints', ...
+        'ExcludedNonpositivePoints'});
     mask = false(size(t));
     selected = find(t >= time_range(1) & t <= time_range(2));
     % 两级窗口依次相叠，要求参与平滑和回归的原始点全部位于指定时段内。
@@ -634,18 +637,22 @@ function [result,mask] = findMinimumCreepRate(t,r,frame,half,time_range)
     if numel(eligible) < 3, return; end
     result.SearchStart_h = t(eligible(1));
     result.SearchEnd_h = t(eligible(end));
-    [observed,k] = min(r(eligible));
-    result = recordRateCandidate(result,t,r,eligible(k));
-    if observed <= 0
-        result.Status = {'NONPOSITIVE_MINIMUM'};
+    % 保留原速率曲线及搜索时段，仅在求最小值时排除零值和负值。
+    positive_indices = eligible(r(eligible) > 0);
+    result.ExcludedNonpositivePoints = numel(eligible)-numel(positive_indices);
+    if isempty(positive_indices)
+        result.Status = {'NO_POSITIVE_RATE'};
         return;
     end
+    [observed,k] = min(r(positive_indices));
+    index = positive_indices(k);
+    result = recordRateCandidate(result,t,r,index);
     result.MinCreepRate_s_1 = observed;
     % 允许恒定正速率的浮点舍入差异。恒速时最低点时刻没有唯一物理意义。
     highest = max(r(eligible));
-    if highest-observed <= 1e-10*highest
+    if result.ExcludedNonpositivePoints == 0 && highest-observed <= 1e-10*highest
         result.Status = {'FLAT_RATE'};
-    elseif k == 1 || k == numel(eligible)
+    elseif index == eligible(1) || index == eligible(end)
         result.Status = {'BOUNDARY_MINIMUM'};
         return;
     else
