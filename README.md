@@ -8,7 +8,7 @@
 
 ### 运行
 
-1. 使用 MATLAB R2019a 或更新版本打开 [`creep_auto_steady.m`](creep_auto_steady.m)。
+1. 使用 MATLAB R2019a 或更新版本打开 [`creep_auto_steady_min_rate.m`](creep_auto_steady_min_rate.m)。
 2. 修改顶部的 `filename`、工作表、数据范围与单位设置。仓库不包含实验数据，脚本中的本机输入路径需要替换。
 3. 默认第一列是小时，第二列是百分数应变：数值 `1` 表示 `1%`。可通过 `time_unit`、`strain_unit` 调整。
 4. 运行脚本，先查看自动识别图和区间。图窗支持缩放。
@@ -66,19 +66,19 @@ node Texture-Creep/creep_mechanism_815C/draw-mechanism.mjs
 查看版本历史：
 
 ```powershell
-git log --oneline -- creep_auto_steady.m
+git log --follow --oneline -- creep_auto_steady_min_rate.m
 ```
 
-将脚本恢复到某次提交，再以新提交记录回退（执行前先提交或备份当前未提交修改）：
+将脚本恢复到改名后的某次提交，再以新提交记录回退（执行前先提交或备份当前未提交修改）：
 
 ```powershell
-git restore --source <提交SHA> -- creep_auto_steady.m
-git add creep_auto_steady.m
+git restore --source <提交SHA> -- creep_auto_steady_min_rate.m
+git add creep_auto_steady_min_rate.m
 git commit -m "Restore creep script to an earlier version"
 git push
 ```
 
-也可以在 GitHub 文件页面的 **History** 中查看每次修改及对应代码。
+也可以在 GitHub 文件页面的 **History** 中查看每次修改及对应代码。改名前的提交使用文件名 `creep_auto_steady.m`，可在对应的提交中查看或下载。
 
 ## 验证状态与仓库范围
 
