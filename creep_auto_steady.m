@@ -1,15 +1,16 @@
-% 蠕变曲线处理与稳态区间自动识别
+% 蠕变曲线处理、稳态区间自动识别与最低蠕变速率估计
 % 修改下方配置后运行。MATLAB R2019a 或更新版本；不依赖额外工具箱。
 % 稳态是按可调整的数值判据识别的候选区间，不是材料机制的自动证明。
+% 手选最低速率时点击速率图上的时间位置。最终结果和自动候选分别见 MinimumRate、AutoMinimumRate。
 clear; clc; close all;
 
 %% 1. 用户配置
-filename = 'D:\2026\实验数据\蠕变数据\参数验证\HD70-2-CreepData.xlsx';
+filename = 'HD70-815-130.xlsx';    % 输入数据文件，可填绝对路径
 sheet_name = '';                   % 空值：读取第一个工作表
 data_range = 'A:B';
-sample_id = 'HD-5';
 output_dir = pwd;
 [~,input_basename,~] = fileparts(filename);
+sample_id = input_basename;
 output_data_filename = [input_basename '_creep_data_auto_steady.xlsx'];
 
 time_unit = 'h';                   % 'h'、'min' 或 's'
@@ -17,7 +18,10 @@ strain_unit = 'percent';           % 1 代表 1%：'percent'；0.01 代表 1%：
 poly_order = 3;
 frame_len_ratio = 0.01;
 N = 10;                           % 逐点应变率回归窗口半宽
-enable_manual_review = true;       % 自动识别后显示“修改范围 / 确认并保存”按钮
+enable_manual_review = true;       % 显示稳态范围和最低速率的复核按钮
+
+minimum_rate_range_h = [-Inf Inf]; % 最低速率的输入时段（h）；可排除加载或断裂后的数据
+minimum_rate_half_window = [];     % [] 复用 N；噪声较大时可仅调整最低速率的回归半宽
 
 % 恢复第一版全段判据；不使用平台中位数和固定时间范围。
 cfg.minPoints = 21;
@@ -77,6 +81,36 @@ assert(frame_len > poly_order, '数据不足以支持当前平滑阶数。');
 strain_smooth = smoothActualTime(time_h, strain_raw, poly_order, frame_len);
 strain_rate = localSlope(time_h, strain_smooth, N) / 3600; % s^-1
 % 保留负值；检出判据会检查正应变率的时间占比。
+
+%% 3.1 独立估计最低蠕变速率
+assert(isnumeric(minimum_rate_range_h) && isreal(minimum_rate_range_h) && ...
+    numel(minimum_rate_range_h) == 2 && minimum_rate_range_h(1) < minimum_rate_range_h(2), ...
+    'minimum_rate_range_h 必须是按升序给出的两个时间界限（h）。');
+if isempty(minimum_rate_half_window), minimum_rate_half_window = N; end
+validateattributes(minimum_rate_half_window, {'numeric'}, ...
+    {'real','scalar','finite','integer','positive'}, mfilename, 'minimum_rate_half_window');
+minimum_rate_curve = strain_rate;
+minimum_rate_overlay = [];
+if minimum_rate_half_window ~= N
+    minimum_rate_curve = localSlope(time_h, strain_smooth, minimum_rate_half_window) / 3600;
+end
+[minimum_rate,minimum_rate_mask] = findMinimumCreepRate(time_h,minimum_rate_curve, ...
+    frame_len,minimum_rate_half_window,minimum_rate_range_h);
+if minimum_rate_half_window ~= N
+    minimum_rate_overlay = minimum_rate_curve;
+    minimum_rate_overlay(~minimum_rate_mask) = NaN;
+end
+fprintf('最低速率判断状态：%s\n',minimum_rate.Status{1});
+if isfinite(minimum_rate.MinCreepRate_s_1)
+    fprintf('最低蠕变速率：%.6e s^-1；时间：%.6g h\n', ...
+        minimum_rate.MinCreepRate_s_1,minimum_rate.Time_h);
+elseif isfinite(minimum_rate.CandidateRate_s_1)
+    fprintf('平滑求导后的最低候选值：%.6e s^-1；时间：%.6g h\n', ...
+        minimum_rate.CandidateRate_s_1,minimum_rate.Time_h);
+end
+if ~minimum_rate.UsableForStressExponent
+    fprintf('最低速率结果需要复核；请检查速率曲线、搜索时段与回归窗口。\n');
+end
 
 %% 4. 按第一版全段判据自动搜索连续候选区间
 [candidates, best] = detectSteady(time_h, strain_raw, strain_rate, cfg);
@@ -170,7 +204,8 @@ grid(ax1,'on'); box(ax1,'on');
 ax2 = subplot(3,1,2);
 % 使用线性纵轴保留零值与负值，避免对数坐标隐藏诊断信息。
 plot(ax2,time_h,strain_rate,'b-','LineWidth',1.2,'DisplayName','Local creep rate');
-hold(ax2,'on');
+hold(ax2,'on'); ax2.Tag = 'FullCreepRate';
+plotMinimumRate(ax2,time_h,minimum_rate,minimum_rate_overlay);
 if found
     yline(ax2,rate_fit,'k--','LineWidth',1.5, ...
         'DisplayName',sprintf('Steady rate (fit): %.3e s^{-1}',rate_fit));
@@ -182,6 +217,8 @@ title(ax2,strrep(status,'_',' ')); grid(ax2,'on'); box(ax2,'on');
 % 单独放大早期速率，避免末期的大速率把低速区压成水平线。
 ax3 = subplot(3,1,3);
 plot(ax3,time_h,strain_rate,'b-','LineWidth',1.2); hold(ax3,'on');
+ax3.Tag = 'ZoomCreepRate';
+plotMinimumRate(ax3,time_h,minimum_rate,minimum_rate_overlay);
 if any(isfinite(primary_trend))
     plot(ax3,time_h,primary_trend,'Color',[0.45 0.2 0.65],'LineWidth',1.4);
     if isfinite(primary.EndEstimate_h)
@@ -210,7 +247,7 @@ if isfinite(primary.EndEstimate_h) && primary.EndEstimate_h > time_h(1)
         yl = ylim(ax);
         p = patch(ax,[time_h(1) primary.EndEstimate_h primary.EndEstimate_h time_h(1)], ...
             [yl(1) yl(1) yl(2) yl(2)],[0.6 0.6 0.6], ...
-            'FaceAlpha',0.15,'EdgeColor','none','HandleVisibility','off');
+            'FaceAlpha',0.15,'EdgeColor','none','HandleVisibility','off','HitTest','off');
         uistack(p,'bottom'); ylim(ax,yl);
     end
 end
@@ -219,7 +256,7 @@ if found
         yl = ylim(ax);
         p = patch(ax,[start_time end_time end_time start_time], ...
             [yl(1) yl(1) yl(2) yl(2)],[0.2 0.7 0.3], ...
-            'FaceAlpha',0.12,'EdgeColor','none','HandleVisibility','off');
+            'FaceAlpha',0.12,'EdgeColor','none','HandleVisibility','off','HitTest','off');
         uistack(p,'bottom'); ylim(ax,yl);
         xline(ax,start_time,':','HandleVisibility','off');
         xline(ax,end_time,':','HandleVisibility','off');
@@ -229,13 +266,15 @@ legend(ax1,'show','Location','best'); legend(ax2,'show','Location','best');
 linkaxes([ax1 ax2],'x');
 drawnow;
 
-%% 5.1 查看自动结果，按需人工修正并重新计算（可反复调整）
+%% 5.1 查看自动结果，按需独立复核稳态区间和最低速率
 auto_fig = fig;
+auto_minimum_rate = minimum_rate;
 manual_history = auto_summary([],:);
 if enable_manual_review
-    fprintf('请先查看自动识别图，可缩放；点击图窗底部“修改范围”或“确认并保存”。\n');
-    [best,summary,fig,manual_history] = reviewInterval(time_h,strain_raw, ...
-        strain_smooth,strain_rate,best,summary,auto_best,cfg,N,fig);
+    fprintf('可先缩放。用“修改稳态范围”或“手选最低速率”复核，再确认保存。\n');
+    [best,summary,fig,manual_history,minimum_rate] = reviewResults(time_h,strain_raw, ...
+        strain_smooth,strain_rate,best,summary,auto_best,cfg,N,fig, ...
+        minimum_rate,minimum_rate_overlay,minimum_rate_curve,minimum_rate_mask);
 end
 found = ~isempty(best);
 steady_mask = false(n,1);
@@ -249,7 +288,7 @@ if found
 end
 if ~isgraphics(fig)
     fig = plotReviewedInterval(time_h,strain_raw,strain_smooth,strain_rate, ...
-        best,auto_best,summary,N);
+        best,auto_best,summary,N,minimum_rate,minimum_rate_overlay);
 end
 
 %% 6. 输出：数据、结论、所有通过筛选的候选区间、参数
@@ -268,10 +307,10 @@ if exist(output_path,'file')
 end
 image_path = [output_path(1:end-5) '.png'];
 print(fig,image_path,'-dpng','-r300');
-if strcmp(summary.SelectionMode{1},'MANUAL')
+if strcmp(summary.SelectionMode{1},'MANUAL') || strcmp(minimum_rate.SelectionMode{1},'MANUAL')
     if ~isgraphics(auto_fig)
         auto_fig = plotReviewedInterval(time_h,strain_raw,strain_smooth,strain_rate, ...
-            auto_best,auto_best,auto_summary,N);
+            auto_best,auto_best,auto_summary,N,auto_minimum_rate,minimum_rate_overlay);
     end
     auto_image_path = [output_path(1:end-5) '_auto.png'];
     print(auto_fig,auto_image_path,'-dpng','-r300');
@@ -286,7 +325,11 @@ details.ExcludedPrimary = false(n,1);
 if isfinite(primary.CutoffIndex)
     details.ExcludedPrimary(1:primary.CutoffIndex-1) = true;
 end
+details.MinimumRateCurve_s_1 = minimum_rate_curve;
+details.InMinimumRateSearch = minimum_rate_mask;
 writetable(details,output_path,'Sheet','ProcessedData');
+writetable(minimum_rate,output_path,'Sheet','MinimumRate');
+writetable(auto_minimum_rate,output_path,'Sheet','AutoMinimumRate');
 writetable(summary,output_path,'Sheet','SteadySummary');
 writetable(auto_summary,output_path,'Sheet','AutoSummary');
 manual_history = addvars(manual_history,(1:height(manual_history))', ...
@@ -306,94 +349,163 @@ writetable(source,output_path,'Sheet','Source');
 fprintf('数据文件：%s\n图片：%s\n',output_path,image_path);
 
 %% 局部函数
-function [best,summary,fig,history] = reviewInterval(t,s,sm,r,best,summary,auto_best,cfg,N,fig)
+function [best,summary,fig,history,minimum_rate] = reviewResults(t,s,sm,r,best,summary, ...
+        auto_best,cfg,N,fig,minimum_rate,minimum_rate_overlay,minimum_rate_curve,minimum_rate_mask)
     history = summary([],:);
     original_fig = fig;
+    auto_minimum_rate = minimum_rate;
+    can_pick_minimum = isfinite(minimum_rate.SearchStart_h) && ...
+        any(minimum_rate_mask & minimum_rate_curve > 0);
+    default_notice = '可先缩放查看。关闭当前图窗会保存当前结果。';
+    notice = default_notice;
     while isgraphics(fig)
-        action = waitForIntervalReview(fig);
-        if ~strcmp(action,'MODIFY'), break; end
-        if isempty(best)
-            defaults = {'',''};
+        is_manual_minimum = strcmp(minimum_rate.SelectionMode{1},'MANUAL');
+        [action,requested_time] = waitForReview(fig,can_pick_minimum,is_manual_minimum,notice);
+        notice = default_notice;
+        if strcmp(action,'FINISH'), break; end
+        if strcmp(action,'PICK_MINIMUM') || strcmp(action,'RESET_MINIMUM')
+            if strcmp(action,'PICK_MINIMUM')
+                [picked,message] = manualMinimumRate(t,minimum_rate_curve,minimum_rate_mask, ...
+                    auto_minimum_rate,requested_time);
+                if ~isempty(message)
+                    notice = message;
+                    continue;
+                end
+                minimum_rate = picked;
+                fprintf('手选最低速率：%.6e s^-1；实测时间：%.6g h（点选 %.6g h）。\n', ...
+                    picked.MinCreepRate_s_1,picked.Time_h,picked.RequestedTime_h);
+            else
+                minimum_rate = auto_minimum_rate;
+                fprintf('已恢复自动最低速率结果。\n');
+            end
         else
-            defaults = {sprintf('%.15g',best.Start_h),sprintf('%.15g',best.End_h)};
-        end
-        prompts = {sprintf('修正起始时间（h），有效范围 %.12g 至 %.12g：',t(1),t(end)), ...
-            '修正结束时间（h）；按范围内的实际采样点计算：'};
-        answer = inputdlg(prompts,'修正区间并重新计算',[1 60],defaults);
-        if isempty(answer), continue; end
-        requested = [str2double(answer{1}),str2double(answer{2})];
-        if any(~isfinite(requested)) || requested(1) >= requested(2)
-            uiwait(errordlg('请输入两个有限数值，且起始时间必须小于结束时间。','区间无效'));
-            continue;
-        end
-        time_tolerance = 32*eps(max(1,max(abs(t))));
-        if requested(1) < t(1)-time_tolerance || requested(2) > t(end)+time_tolerance
-            uiwait(errordlg(sprintf('区间必须位于 %.12g 至 %.12g h 的实测范围内。', ...
-                t(1),t(end)),'超出数据范围'));
-            continue;
-        end
-        i = find(t >= requested(1)-time_tolerance,1);
-        j = find(t <= requested(2)+time_tolerance,1,'last');
-        if isempty(i) || isempty(j) || j-i+1 < 3
-            uiwait(errordlg('选定范围内至少需要 3 个不同时间的实测点。','数据点不足'));
-            continue;
-        end
-        [updated,passed] = manualIntervalMetrics(t,s,r,i,j,cfg);
-        updated = addvars(updated,{'MANUAL_SELECTED'},'Before',1,'NewVariableNames','Status');
-        updated.Stage2EndStrain_fraction = s(j);
-        updated.Stage2EndStrain_percent = s(j)*100;
-        updated.Stage1EndEstimate_h = summary.Stage1EndEstimate_h; % 保留自动一阶段估计供参考
-        updated.Stage2Start_h = t(i); updated.Stage2End_h = t(j);
-        updated.SelectionMode = {'MANUAL'};
-        updated.PassesFullIntervalCriteria = passed;
-        updated.RequestedStart_h = requested(1); updated.RequestedEnd_h = requested(2);
-        summary = updated;
-        names = {'StartIndex','EndIndex','Start_h','End_h','Duration_h', ...
-            'StrainSlope_s_1','MeanRate_s_1','RateCV','RelativeDrift', ...
-            'HalfSlopeDifference','StrainR2','PositiveTimeFraction','StableRateTimeFraction'};
-        best = updated(:,names);
-        history = [history;updated];
-        fprintf('\n人工修正请求：%.12g 至 %.12g h\n',requested(1),requested(2));
-        fprintf('实际计算区间：%.12g 至 %.12g h（%d 个实测点）\n',t(i),t(j),j-i+1);
-        fprintf('重新拟合速率：%.6e s^-1；R²=%.5f；结束原始应变：%.6g%%\n', ...
-            best.StrainSlope_s_1,best.StrainR2,s(j)*100);
-        if passed
-            fprintf('人工区间通过全部全段自动判据。\n');
-        else
-            fprintf('人工区间未通过全部全段自动判据；保留人工选择并标记，未自动改回原区间。\n');
+            if isempty(best)
+                defaults = {'',''};
+            else
+                defaults = {sprintf('%.15g',best.Start_h),sprintf('%.15g',best.End_h)};
+            end
+            prompts = {sprintf('修正起始时间（h），有效范围 %.12g 至 %.12g：',t(1),t(end)), ...
+                '修正结束时间（h）；按范围内的实际采样点计算：'};
+            answer = inputdlg(prompts,'修正区间并重新计算',[1 60],defaults);
+            if isempty(answer), continue; end
+            requested = [str2double(answer{1}),str2double(answer{2})];
+            if any(~isfinite(requested)) || requested(1) >= requested(2)
+                uiwait(errordlg('请输入两个有限数值，且起始时间必须小于结束时间。','区间无效'));
+                continue;
+            end
+            time_tolerance = 32*eps(max(1,max(abs(t))));
+            if requested(1) < t(1)-time_tolerance || requested(2) > t(end)+time_tolerance
+                uiwait(errordlg(sprintf('区间必须位于 %.12g 至 %.12g h 的实测范围内。', ...
+                    t(1),t(end)),'超出数据范围'));
+                continue;
+            end
+            i = find(t >= requested(1)-time_tolerance,1);
+            j = find(t <= requested(2)+time_tolerance,1,'last');
+            if isempty(i) || isempty(j) || j-i+1 < 3
+                uiwait(errordlg('选定范围内至少需要 3 个不同时间的实测点。','数据点不足'));
+                continue;
+            end
+            [updated,passed] = manualIntervalMetrics(t,s,r,i,j,cfg);
+            updated = addvars(updated,{'MANUAL_SELECTED'},'Before',1,'NewVariableNames','Status');
+            updated.Stage2EndStrain_fraction = s(j);
+            updated.Stage2EndStrain_percent = s(j)*100;
+            updated.Stage1EndEstimate_h = summary.Stage1EndEstimate_h; % 保留自动一阶段估计供参考
+            updated.Stage2Start_h = t(i); updated.Stage2End_h = t(j);
+            updated.SelectionMode = {'MANUAL'};
+            updated.PassesFullIntervalCriteria = passed;
+            updated.RequestedStart_h = requested(1); updated.RequestedEnd_h = requested(2);
+            summary = updated;
+            names = {'StartIndex','EndIndex','Start_h','End_h','Duration_h', ...
+                'StrainSlope_s_1','MeanRate_s_1','RateCV','RelativeDrift', ...
+                'HalfSlopeDifference','StrainR2','PositiveTimeFraction','StableRateTimeFraction'};
+            best = updated(:,names);
+            history = [history;updated];
+            fprintf('\n人工修正请求：%.12g 至 %.12g h\n',requested(1),requested(2));
+            fprintf('实际计算区间：%.12g 至 %.12g h（%d 个实测点）\n',t(i),t(j),j-i+1);
+            fprintf('重新拟合速率：%.6e s^-1；R²=%.5f；结束原始应变：%.6g%%\n', ...
+                best.StrainSlope_s_1,best.StrainR2,s(j)*100);
+            if passed
+                fprintf('人工区间通过全部全段自动判据。\n');
+            else
+                fprintf('人工区间未通过全部全段自动判据；保留人工选择并标记，未自动改回原区间。\n');
+            end
         end
         previous_fig = fig;
-        fig = plotReviewedInterval(t,s,sm,r,best,auto_best,summary,N);
+        fig = plotReviewedInterval(t,s,sm,r,best,auto_best,summary,N,minimum_rate,minimum_rate_overlay);
+        if ~strcmp(action,'MODIFY')
+            % 手选或恢复最低速率后保留速率图的放大范围，便于复核和再次选点。
+            for tag = {'FullCreepRate','ZoomCreepRate'}
+                old_ax = findobj(previous_fig,'Type','axes','Tag',tag{1});
+                new_ax = findobj(fig,'Type','axes','Tag',tag{1});
+                xlim(new_ax,xlim(old_ax)); ylim(new_ax,ylim(old_ax));
+            end
+        end
         if isgraphics(previous_fig) && ~isequal(previous_fig,original_fig)
             close(previous_fig); % 仅关闭本流程上一张人工复核图，自动图保留
         end
     end
 end
 
-function action = waitForIntervalReview(fig)
-    % uiwait 只等待按钮，不将图窗设为模态；用户可先缩放和检查自动结果。
-    setappdata(fig,'IntervalReviewAction','FINISH');
-    controls = gobjects(3,1);
-    controls(1) = uicontrol(fig,'Style','text','Units','normalized', ...
-        'Position',[0.04 0.002 0.55 0.026], ...
-        'String','可先缩放查看；关闭图窗将保留当前结果并保存。','BackgroundColor','w');
-    controls(2) = uicontrol(fig,'Style','pushbutton','Units','normalized', ...
-        'Position',[0.60 0.003 0.16 0.028],'String','修改范围', ...
-        'Callback',@(~,~) finishIntervalReview(fig,'MODIFY'));
-    controls(3) = uicontrol(fig,'Style','pushbutton','Units','normalized', ...
-        'Position',[0.78 0.003 0.18 0.028],'String','确认并保存', ...
-        'Callback',@(~,~) finishIntervalReview(fig,'FINISH'));
-    drawnow; uiwait(fig);
+function [action,picked_time] = waitForReview(fig,can_pick,can_reset,notice)
     action = 'FINISH';
-    if isgraphics(fig)
-        action = getappdata(fig,'IntervalReviewAction');
-        delete(controls(isgraphics(controls)));
-    end
-end
+    picked_time = NaN;
+    old_click = fig.WindowButtonDownFcn;
+    old_key = fig.WindowKeyPressFcn;
+    old_pointer = fig.Pointer;
 
-function finishIntervalReview(fig,action)
-    setappdata(fig,'IntervalReviewAction',action);
-    uiresume(fig);
+    message = uicontrol(fig,'Style','text','Units','normalized', ...
+        'Position',[0.05 0.035 0.90 0.025],'String',notice,'BackgroundColor','w');
+    labels = {'修改稳态范围','手选最低速率','恢复自动最低速率','确认并保存'};
+    callbacks = {@(~,~) finish('MODIFY'),@startPick,@(~,~) finish('RESET_MINIMUM'), ...
+        @(~,~) finish('FINISH')};
+    controls = gobjects(4,1);
+    for k = 1:numel(labels)
+        controls(k) = uicontrol(fig,'Style','pushbutton','Units','normalized', ...
+            'Position',[0.05+(k-1)*0.23 0.005 0.21 0.029],'String',labels{k}, ...
+            'Callback',callbacks{k});
+    end
+    if ~can_pick, controls(2).Enable = 'off'; end
+    if ~can_reset, controls(3).Enable = 'off'; end
+    uiwait(fig);
+    if isgraphics(fig)
+        cancelPick();
+        delete([message;controls]);
+    end
+
+    function startPick(~,~)
+        zoom(fig,'off'); pan(fig,'off');
+        fig.WindowButtonDownFcn = @selectPoint;
+        fig.WindowKeyPressFcn = @handleKey;
+        fig.Pointer = 'crosshair';
+        message.String = '请在速率图上单击所选时间，按 Esc 取消。';
+    end
+
+    function selectPoint(~,~)
+        if ~strcmp(fig.SelectionType,'normal') || isempty(fig.CurrentObject), return; end
+        ax = ancestor(fig.CurrentObject,'axes');
+        if isempty(ax) || ~any(strcmp(ax.Tag,{'FullCreepRate','ZoomCreepRate'})), return; end
+        point = ax.CurrentPoint(1,1:2);
+        if point(1) < ax.XLim(1) || point(1) > ax.XLim(2) || ...
+                point(2) < ax.YLim(1) || point(2) > ax.YLim(2), return; end
+        picked_time = point(1);
+        finish('PICK_MINIMUM');
+    end
+
+    function handleKey(~,event)
+        if strcmp(event.Key,'escape'), cancelPick(); end
+    end
+
+    function cancelPick()
+        fig.WindowButtonDownFcn = old_click;
+        fig.WindowKeyPressFcn = old_key;
+        fig.Pointer = old_pointer;
+        message.String = notice;
+    end
+
+    function finish(next_action)
+        action = next_action;
+        uiresume(fig);
+    end
 end
 
 function [metrics,passed] = manualIntervalMetrics(t,s,r,i,j,cfg)
@@ -442,7 +554,7 @@ function slope = weightedRawSlope(t,s)
     slope = sum(w.*x.*y)/sum(w.*x.^2);
 end
 
-function fig = plotReviewedInterval(t,s,sm,r,best,auto_best,summary,N)
+function fig = plotReviewedInterval(t,s,sm,r,best,auto_best,summary,N,minimum_rate,minimum_rate_overlay)
     fig = figure('Position',[120 50 1000 1000],'Color','w');
     axes_list = gobjects(3,1);
     axes_list(1) = subplot(3,1,1);
@@ -457,6 +569,10 @@ function fig = plotReviewedInterval(t,s,sm,r,best,auto_best,summary,N)
     axes_list(3) = subplot(3,1,3);
     plot(t,r,'b-','DisplayName','Local creep rate'); hold on;
     ylabel('Creep rate (s^{-1})'); title('Rate near selected interval (zoom)'); grid on; box on;
+    axes_list(2).Tag = 'FullCreepRate'; axes_list(3).Tag = 'ZoomCreepRate';
+    for ax = axes_list(2:3)'
+        plotMinimumRate(ax,t,minimum_rate,minimum_rate_overlay);
+    end
     if ~isempty(best)
         i = best.StartIndex; j = best.EndIndex;
         fit_y = best.StrainSlope_s_1*3600*(t(i:j)-t(i));
@@ -489,14 +605,98 @@ function fig = plotReviewedInterval(t,s,sm,r,best,auto_best,summary,N)
             if strcmp(summary.SelectionMode{1},'MANUAL'), color = [1 0.55 0.1]; end
             p = patch(ax,[best.Start_h best.End_h best.End_h best.Start_h], ...
                 [yl(1) yl(1) yl(2) yl(2)],color,'FaceAlpha',0.12, ...
-                'EdgeColor','none','HandleVisibility','off');
+                'EdgeColor','none','HandleVisibility','off','HitTest','off');
             uistack(p,'bottom'); ylim(ax,yl);
             xline(ax,best.Start_h,'--','HandleVisibility','off');
             xline(ax,best.End_h,'--','HandleVisibility','off');
         end
     end
     legend(axes_list(1),'show','Location','best');
+    legend(axes_list(2),'show','Location','best');
     linkaxes(axes_list(1:2),'x'); drawnow;
+end
+
+function [result,mask] = findMinimumCreepRate(t,r,frame,half,time_range)
+    result = table({'INSUFFICIENT_SUPPORT'},{'AUTO'},false,NaN,NaN,NaN,NaN, ...
+        NaN,NaN,NaN,NaN,frame,2*half+1, ...
+        'VariableNames',{'Status','SelectionMode','UsableForStressExponent','MinCreepRate_s_1', ...
+        'CandidateRate_s_1','Time_h','RequestedTime_h','SearchStart_h','SearchEnd_h', ...
+        'WindowStart_h','WindowEnd_h','SmoothingFramePoints','SlopeWindowPoints'});
+    mask = false(size(t));
+    selected = find(t >= time_range(1) & t <= time_range(2));
+    % 两级窗口依次相叠，要求参与平滑和回归的原始点全部位于指定时段内。
+    guard = floor(frame/2)+half;
+    if numel(selected)-2*guard < 3, return; end
+    first = selected(1)+guard;
+    last = selected(end)-guard;
+    mask(first:last) = isfinite(r(first:last));
+    eligible = find(mask);
+    if numel(eligible) < 3, return; end
+    result.SearchStart_h = t(eligible(1));
+    result.SearchEnd_h = t(eligible(end));
+    [observed,k] = min(r(eligible));
+    result = recordRateCandidate(result,t,r,eligible(k));
+    if observed <= 0
+        result.Status = {'NONPOSITIVE_MINIMUM'};
+        return;
+    end
+    result.MinCreepRate_s_1 = observed;
+    % 允许恒定正速率的浮点舍入差异。恒速时最低点时刻没有唯一物理意义。
+    highest = max(r(eligible));
+    if highest-observed <= 1e-10*highest
+        result.Status = {'FLAT_RATE'};
+    elseif k == 1 || k == numel(eligible)
+        result.Status = {'BOUNDARY_MINIMUM'};
+        return;
+    else
+        result.Status = {'INTERIOR_MINIMUM'};
+    end
+    result.UsableForStressExponent = true;
+end
+
+function [result,message] = manualMinimumRate(t,r,mask,automatic,requested_time)
+    result = automatic;
+    message = '';
+    if ~isfinite(requested_time) || requested_time < automatic.SearchStart_h || ...
+            requested_time > automatic.SearchEnd_h
+        message = sprintf('请在 %.6g 至 %.6g h 的可搜索范围内重新点选。', ...
+            automatic.SearchStart_h,automatic.SearchEnd_h);
+        return;
+    end
+    [~,index] = min(abs(t-requested_time));
+    if ~mask(index) || r(index) <= 0
+        message = '该点没有有效正速率。请重新点选，或调整最低速率回归窗口。';
+        return;
+    end
+    result = recordRateCandidate(result,t,r,index);
+    result.Status = {'MANUAL_SELECTED'};
+    result.SelectionMode = {'MANUAL'};
+    result.MinCreepRate_s_1 = r(index);
+    result.UsableForStressExponent = true;
+    result.RequestedTime_h = requested_time;
+end
+
+function result = recordRateCandidate(result,t,r,index)
+    guard = floor(result.SmoothingFramePoints/2)+floor(result.SlopeWindowPoints/2);
+    result.CandidateRate_s_1 = r(index);
+    result.Time_h = t(index);
+    result.WindowStart_h = t(index-guard);
+    result.WindowEnd_h = t(index+guard);
+end
+
+function plotMinimumRate(ax,t,minimum,overlay)
+    orange = [0.85 0.40 0.05];
+    if ~isempty(overlay)
+        plot(ax,t,overlay,'Color',orange,'LineWidth',1.2,'DisplayName','Minimum-rate search curve');
+    end
+    if isfinite(minimum.CandidateRate_s_1)
+        label = 'Auto minimum';
+        if strcmp(minimum.SelectionMode{1},'MANUAL'), label = 'Manual rate'; end
+        plot(ax,minimum.Time_h,minimum.CandidateRate_s_1,'o', ...
+            'Color',orange,'MarkerFaceColor',orange,'MarkerSize',7, ...
+            'DisplayName',sprintf('%s: %.3e s^{-1} at %.3g h (%s)', ...
+            label,minimum.CandidateRate_s_1,minimum.Time_h,strrep(minimum.Status{1},'_',' ')));
+    end
 end
 
 function smooth_y = smoothActualTime(t,y,order,frame)
